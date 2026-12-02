@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Upload Game Manager</title>
-  <!-- Add Bootstrap CSS -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -48,22 +48,30 @@
 
     .header {
       text-align: center;
-      margin-bottom: 3rem;
-      padding: 2rem 0;
+      margin-bottom: 2.5rem;
+      padding: 1.5rem 0;
     }
 
     .header h1 {
-      font-size: 3rem;
+      font-size: 2.75rem;
       font-weight: 700;
       background: linear-gradient(135deg, var(--primary-color), var(--secondary-color));
       background-clip: text;
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
-      margin-bottom: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+
+    .welcome-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+      justify-content: center;
     }
 
     .welcome-text {
-      font-size: 1.25rem;
+      font-size: 1.1rem;
       color: var(--text-secondary);
       font-weight: 500;
     }
@@ -81,10 +89,6 @@
     .card:hover {
       transform: translateY(-2px);
       box-shadow: 0 32px 64px -12px rgba(0, 0, 0, 0.35);
-    }
-
-    .upload-section {
-      margin-bottom: 3rem;
     }
 
     .section-title {
@@ -119,7 +123,7 @@
     .form-control:focus {
       background: var(--background-secondary);
       border-color: var(--primary-color);
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.1);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15);
       color: var(--text-primary);
     }
 
@@ -184,6 +188,19 @@
       color: white;
     }
 
+    .btn-outline-light {
+      border: 1px solid var(--border-color);
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 0.45rem 1rem;
+      font-size: 0.875rem;
+    }
+
+    .btn-outline-light:hover {
+      background: var(--background-card);
+      color: var(--text-primary);
+    }
+
     .file-upload-wrapper {
       position: relative;
       margin-bottom: 1.25rem;
@@ -191,6 +208,7 @@
 
     .file-upload-input {
       position: absolute;
+      inset: 0;
       opacity: 0;
       width: 100%;
       height: 100%;
@@ -222,10 +240,6 @@
       color: var(--primary-color);
     }
 
-    .search-section {
-      margin-bottom: 2rem;
-    }
-
     .game-actions {
       display: flex;
       flex-wrap: wrap;
@@ -237,53 +251,32 @@
       background: var(--background-secondary);
       border: 1px solid var(--border-color);
       border-radius: 0.75rem;
-      padding: 1.5rem;
+      padding: 1.25rem;
       font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
       font-size: 0.9rem;
       color: var(--success-color);
-      margin-top: 1.5rem;
+      white-space: pre-wrap;
+    }
+
+    .code-display.is-error {
+      color: #fca5a5;
+      border-color: var(--danger-color);
     }
 
     .loading-spinner {
       display: none;
-      /* Ẩn mặc định */
       position: fixed;
-      top: 0;
-      left: 0;
-      width: 100%;
-      height: 100%;
-      background: rgba(15, 23, 42, 0.8);
-      /* mờ nền */
+      inset: 0;
+      background: rgba(15, 23, 42, 0.82);
       z-index: 9999;
-
-      display: flex;
-      /* căn giữa */
       justify-content: center;
       align-items: center;
       flex-direction: column;
       color: #fff;
-      font-size: 1rem;
-    }
-
-    /* Khi muốn hiện spinner */
-    .loading-spinner {
-      display: none;
-      /* Ẩn mặc định */
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 100%;
-      height: 100%;
-      background: rgba(15, 23, 42, 0.8);
-      z-index: 9999;
-      justify-content: center;
-      align-items: center;
-      flex-direction: column;
     }
 
     .loading-spinner.active {
       display: flex;
-      /* Chỉ hiện khi có class active */
     }
 
     .loading-text {
@@ -292,7 +285,6 @@
       font-size: 1.1rem;
     }
 
-    /* Responsive Design */
     @media (max-width: 768px) {
       .main-container {
         padding: 1rem;
@@ -316,7 +308,6 @@
       }
     }
 
-    /* Custom scrollbar */
     ::-webkit-scrollbar {
       width: 8px;
     }
@@ -334,13 +325,7 @@
       background: var(--primary-color);
     }
   </style>
-  <!-- production version, optimized for size and speed -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/vue/2.6.14/vue.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/axios/0.24.0/axios.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.0/FileSaver.min.js"
-    integrity="sha512-csNcFYJniKjJxRWRV1R7fvnXrycHP6qDR21mgz1ZP55xY5d+aHLfo9/FcGDQLfn2IfngbAHd8LdfsagcCqgTcQ=="
-    crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-  <script src="js/utils.js"></script>
+  <script src="https://unpkg.com/vue@3.5.13/dist/vue.global.prod.js"></script>
 </head>
 
 <body>
@@ -349,90 +334,111 @@
       <!-- Header Section -->
       <div class="header">
         <h1>🎮 Game Upload Manager</h1>
-        <div class="welcome-text" v-if="user">
-          Xin chào, <strong>{{user}}</strong>!
+        <div class="welcome-bar" v-if="isAuthenticated">
+          <span class="welcome-text">
+            Xin chào, <strong>{{ user || 'Người dùng' }}</strong>
+            <span class="badge ms-1" :class="isAdmin ? 'bg-primary' : 'bg-secondary'">{{ role }}</span>
+          </span>
+          <button type="button" @click="logout" class="btn btn-outline-light">Đăng xuất</button>
         </div>
       </div>
 
-      <!-- Upload Section -->
-      <div v-if="isAdmin">
-        <div class="card upload-section">
+      <!-- Loading Auth State -->
+      <div v-if="isCheckingAuth" class="card text-center">
+        <div class="spinner-border text-primary mx-auto mb-3" role="status"></div>
+        <p class="text-secondary mb-0">Đang kiểm tra phiên đăng nhập...</p>
+      </div>
+
+      <!-- Authenticated Content -->
+      <div v-else-if="isAuthenticated">
+        <!-- Upload Section (Chỉ Admin) -->
+        <div v-if="isAdmin" class="card upload-section">
           <h2 class="section-title">📤 Upload Game Mới</h2>
 
           <div class="file-upload-wrapper">
-            <input type="file" name="file" ref="file" @change="handleFileUpload" class="file-upload-input" />
+            <input
+              type="file"
+              name="file"
+              ref="file"
+              accept=".zip,application/zip,application/x-zip-compressed"
+              @change="handleFileUpload"
+              class="file-upload-input"
+            />
             <label class="file-upload-label">
               <div class="file-upload-text">
                 <template v-if="fileName">
                   <strong>{{ fileName }}</strong>
                 </template>
                 <template v-else>
-                  <strong>Kéo thả file vào đây</strong> hoặc <strong>click để chọn file</strong>
-                  <br><small>Hỗ trợ các định dạng file game</small>
+                  <strong>Kéo thả file ZIP vào đây</strong> hoặc <strong>click để chọn file</strong>
+                  <br><small>Chỉ hỗ trợ tệp nén định dạng .zip</small>
                 </template>
               </div>
             </label>
           </div>
 
-          <!-- <div class="file-upload-wrapper">
-            <input type="file" name="file" ref="file" v-on:change="handleFileUpload()" class="file-upload-input" />
-            <label class="file-upload-label">
-              <div class="file-upload-text">
-                <strong>Kéo thả file vào đây</strong> hoặc <strong>click để chọn file</strong>
-                <br><small>Hỗ trợ các định dạng file game</small>
-              </div>
-            </label>
-          </div> -->
-
           <div class="mb-3">
             <label class="form-label">Tên Game</label>
-            <input type="text" name="name" v-model="name" class="form-control" placeholder="Nhập tên game..." />
+            <input
+              type="text"
+              name="name"
+              v-model="name"
+              class="form-control"
+              placeholder="Chỉ gồm chữ cái, số, _, -, . (ví dụ: my_game_v1)"
+            />
           </div>
 
-          <button type="button" v-on:click="uploadGame" class="btn btn-primary">
-            📤 Upload Game
+          <button type="button" @click="uploadGame" class="btn btn-primary" :disabled="isUploading">
+            📤 {{ isUploading ? 'Đang tải lên...' : 'Upload Game' }}
           </button>
         </div>
 
-        <!-- Search and Game Management Section -->
+        <!-- Search and Game Management Section (Admin & User) -->
         <div class="card search-section">
           <h2 class="section-title">🔍 Quản Lý Game</h2>
 
           <div class="mb-3">
             <label class="form-label">Tìm kiếm Game</label>
-            <input type="text" v-model="searchQuery" placeholder="Gõ tên game để tìm kiếm..." class="form-control">
+            <input
+              type="text"
+              v-model="searchQuery"
+              placeholder="Gõ tên game để tìm kiếm..."
+              class="form-control"
+            />
           </div>
 
           <div class="mb-3">
-            <label class="form-label">Chọn Game</label>
-            <select v-model="selected" class="form-control">
+            <label class="form-label">Chọn Game ({{ filteredGames.length }})</label>
+            <select v-model="selectedId" class="form-control">
               <option disabled value="">Chọn một game...</option>
-              <option v-for="(item, index) in filteredGames" :value="index" :key="item.id">{{ item.name }}</option>
+              <option v-for="item in filteredGames" :value="item._id" :key="item._id">
+                {{ item.name }}
+              </option>
             </select>
           </div>
 
-          <div class="game-actions" v-if="selected !== ''">
-            <button v-if="isCanTest" v-on:click="testGame" class="btn btn-primary">
+          <div class="game-actions" v-if="selectedGame">
+            <button v-if="isCanTest" @click="testGame" class="btn btn-primary">
               🎯 Test Game
             </button>
-            <button v-if="isCanTest" v-on:click="openPlayableModal" class="btn btn-success">
+            <button v-if="isCanTest" @click="openPlayableModal" class="btn btn-success">
               🎬 Xuất Playable Ad
             </button>
-            <button v-if="isCanDelete" v-on:click="deleteGame" class="btn btn-danger">
+            <button v-if="isCanDelete" @click="deleteGame" class="btn btn-danger">
               🗑️ Xóa Game
             </button>
           </div>
         </div>
 
         <!-- Playable Ad Modal / Options -->
-        <div v-if="showPlayableModal" class="card">
-          <h2 class="section-title">🎬 Xuất bản Playable Ad (Giới hạn 2MB - 5MB)</h2>
+        <div v-if="showPlayableModal && selectedGame" class="card">
+          <h2 class="section-title">🎬 Xuất bản Playable Ad — {{ selectedGame.name }} (Giới hạn 2MB - 5MB)</h2>
           <p class="text-secondary">Chọn định dạng xuất bản dành cho mạng quảng cáo (IronSource, AppLovin, Google, Facebook,...):</p>
-          
+
           <div class="mb-3">
             <label class="form-label">Định dạng Playable Ad</label>
             <select v-model="playableFormat" @change="checkPlayableInfo" class="form-control">
-              <option value="single-html">Single-File HTML (Gộp toàn bộ CSS/JS/Assets vào 1 file index.html)</option>
+              <option value="single-html">Single-File HTML (Gộp toàn bộ CSS/JS/Assets vào 1 file HTML)</option>
               <option value="zip">ZIP Bundle Ad (Gói ZIP tối ưu cho Google / FB Ads)</option>
             </select>
           </div>
@@ -446,27 +452,34 @@
 
           <div v-else-if="playableInfo" class="p-3 mb-3 rounded" style="background: var(--background-secondary); border: 1px solid var(--border-color);">
             <p class="mb-1"><strong>Tên tệp xuất:</strong> {{ playableInfo.filename }}</p>
-            <p class="mb-1"><strong>Dung lượng:</strong> <span :style="{ color: playableInfo.isWithinLimit5MB ? '#10b981' : '#ef4444', fontWeight: 'bold', fontSize: '1.05rem' }">{{ playableInfo.sizeMB }} MB</span></p>
             <p class="mb-1">
-              <strong>Chuẩn 2MB:</strong> 
-              <span v-if="playableInfo.isWithinLimit2MB" class="badge bg-success">✅ Đạt chuẩn (<= 2MB)</span>
+              <strong>Dung lượng:</strong>
+              <span :style="{ color: playableInfo.isWithinLimit5MB ? '#10b981' : '#ef4444', fontWeight: 'bold', fontSize: '1.05rem' }">
+                {{ playableInfo.sizeMB }} MB
+              </span>
+            </p>
+            <p class="mb-1">
+              <strong>Chuẩn 2MB:</strong>
+              <span v-if="playableInfo.isWithinLimit2MB" class="badge bg-success">✅ Đạt chuẩn (&lt;= 2MB)</span>
               <span v-else class="badge bg-warning text-dark">⚠️ Vượt 2MB</span>
             </p>
             <p class="mb-2">
-              <strong>Chuẩn 5MB:</strong> 
-              <span v-if="playableInfo.isWithinLimit5MB" class="badge bg-success">✅ Đạt chuẩn (<= 5MB)</span>
+              <strong>Chuẩn 5MB:</strong>
+              <span v-if="playableInfo.isWithinLimit5MB" class="badge bg-success">✅ Đạt chuẩn (&lt;= 5MB)</span>
               <span v-else class="badge bg-danger">❌ Vượt quá 5MB</span>
             </p>
             <div v-if="!playableInfo.isWithinLimit5MB" class="alert alert-warning py-2 px-3 mt-2 mb-0" style="font-size: 0.85rem;">
-              <strong>💡 Gợi ý tối ưu:</strong> Với game dung lượng lớn (như Unity), hãy cấu hình trong Unity Editor: <em>Managed Stripping = High</em>, <em>Code Generation = Smaller</em>, <em>Enable Exceptions = None</em>, hoặc xuất định dạng <strong>ZIP Bundle Ad</strong>.
+              <strong>💡 Gợi ý tối ưu:</strong> Với game dung lượng lớn (như Unity), hãy cấu hình trong Unity Editor:
+              <em>Managed Stripping = High</em>, <em>Code Generation = Smaller</em>, <em>Enable Exceptions = None</em>,
+              hoặc xuất định dạng <strong>ZIP Bundle Ad</strong>.
             </div>
           </div>
 
           <div class="d-flex gap-2 mt-3">
-            <button v-on:click="downloadPlayableAd" class="btn btn-success" :disabled="isCheckingPlayable || !playableInfo">
+            <button @click="downloadPlayableAd" class="btn btn-success" :disabled="isCheckingPlayable || !playableInfo">
               📥 Tải xuống Playable Ad
             </button>
-            <button v-on:click="showPlayableModal = false" class="btn btn-secondary" style="background: var(--border-color); color: white;">
+            <button @click="showPlayableModal = false" class="btn btn-secondary" style="background: var(--border-color); color: white;">
               Đóng
             </button>
           </div>
@@ -475,27 +488,29 @@
         <!-- Response Message -->
         <div v-if="message" class="card">
           <h2 class="section-title">📋 Kết Quả</h2>
-          <div class="code-display">
+          <div class="code-display" :class="{ 'is-error': messageIsError }">
             {{ message }}
           </div>
         </div>
       </div>
 
-      <!-- Access Denied Message -->
-      <div v-if="!isAdmin" class="card text-center">
-        <h2 class="section-title">🚫 Truy Cập Bị Từ Chối</h2>
-        <p class="text-secondary">Bạn không có quyền truy cập vào trang này.</p>
+      <!-- Unauthenticated Message -->
+      <div v-else class="card text-center">
+        <h2 class="section-title justify-content-center">🔒 Yêu Cầu Đăng Nhập</h2>
+        <p class="text-secondary mb-3">Bạn cần đăng nhập để quản lý và chạy thử game.</p>
+        <div>
+          <a href="/login.html" class="btn btn-primary">Đi tới trang Đăng nhập</a>
+        </div>
+      </div>
+
+      <!-- Global Loading Overlay -->
+      <div class="loading-spinner" :class="{ active: isUploading }">
+        <div class="spinner-border text-primary" role="status">
+          <span class="visually-hidden">Đang tải...</span>
+        </div>
+        <p class="loading-text">Đang xử lý, vui lòng chờ...</p>
       </div>
     </div>
-
-    <!-- Loading Spinner -->
-    <div id="loading" class="loading-spinner">
-      <div class="spinner-border text-primary" role="status">
-        <span class="visually-hidden">Đang tải...</span>
-      </div>
-      <p class="loading-text">Đang xử lý, vui lòng chờ...</p>
-    </div>
-
   </div>
 
   <script src="js/upload.js"></script>

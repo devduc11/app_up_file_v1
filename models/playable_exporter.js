@@ -1,7 +1,14 @@
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const zlib = require('zlib');
+const util = require('util');
 const archiver = require('archiver');
+
+const gzipAsync = util.promisify(zlib.gzip);
+
+// Cache kết quả export theo chữ ký thư mục để tránh nén lặp lại giữa /export-playable-info và /export-playable
+const exportCache = new Map();
 
 // Bảng tra cứu MIME type đầy đủ cho Cocos, Unity WebGL, Phaser, Construct,...
 const MIME_TYPES = {
@@ -28,42 +35,106 @@ const MIME_TYPES = {
     '.mem': 'application/octet-stream'
 };
 
+const SKIP_EXTENSIONS = new Set([
+    '.map', '.md', '.txt', '.ds_store', '.gitignore', '.npmignore', '.log', '.bat', '.sh'
+]);
+
+const COMPRESSIBLE_EXTS = new Set(['.json', '.svg', '.xml', '.atlas', '.plist']);
+
+function isGzipBuffer(buf) {
+    return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
 /**
- * Nén file bằng Gzip Level 9 và chuyển sang mã Base64
+ * Nén file bằng Gzip Level 9 bất đồng bộ (không block Event Loop) và chuyển sang Base64.
+ * Nếu file đã được nén Gzip sẵn (magic bytes 1f 8b), giữ nguyên để tránh nén trùng.
  */
-function compressToBase64Gzip(filePath) {
-    const data = fs.readFileSync(filePath);
-    const compressed = zlib.gzipSync(data, { level: 9 });
+async function compressToBase64Gzip(filePath) {
+    const data = await fsp.readFile(filePath);
+    if (isGzipBuffer(data)) {
+        return data.toString('base64');
+    }
+    const compressed = await gzipAsync(data, { level: 9 });
     return compressed.toString('base64');
 }
 
 /**
- * Đọc tất cả các file trong thư mục theo dạng đệ quy
+ * Đọc tất cả các file trong thư mục theo dạng đệ quy (async)
  */
-function getAllFiles(dirPath, arrayOfFiles = [], baseDir = dirPath) {
-    const files = fs.readdirSync(dirPath);
+async function getAllFiles(dirPath, arrayOfFiles = [], baseDir = dirPath) {
+    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
 
-    files.forEach((file) => {
-        const fullPath = path.join(dirPath, file);
-        if (fs.statSync(fullPath).isDirectory()) {
-            getAllFiles(fullPath, arrayOfFiles, baseDir);
-        } else {
+    for (const entry of entries) {
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isSymbolicLink()) {
+            continue;
+        }
+        if (entry.isDirectory()) {
+            await getAllFiles(fullPath, arrayOfFiles, baseDir);
+        } else if (entry.isFile()) {
             const relativePath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
             arrayOfFiles.push({ fullPath, relativePath });
         }
-    });
+    }
 
     return arrayOfFiles;
 }
 
+function filterProductionFiles(allFiles) {
+    return allFiles.filter((f) => {
+        const ext = path.extname(f.fullPath).toLowerCase();
+        const base = path.basename(f.fullPath);
+        if (SKIP_EXTENSIONS.has(ext)) return false;
+        if (base === '.DS_Store' || base === 'Thumbs.db') return false;
+        if (f.relativePath.startsWith('__MACOSX/')) return false;
+        return true;
+    });
+}
+
+function normalizeAssetRef(rawRef) {
+    if (!rawRef || typeof rawRef !== 'string') return '';
+    return rawRef.split('?')[0].split('#')[0].replace(/^\.\//, '').replace(/^\//, '');
+}
+
+function findMatchingFile(files, rawRef) {
+    const cleanRef = normalizeAssetRef(rawRef);
+    if (!cleanRef) return null;
+    return (
+        files.find((f) => f.relativePath === cleanRef) ||
+        files.find((f) => f.relativePath.endsWith('/' + cleanRef)) ||
+        files.find((f) => cleanRef.endsWith('/' + f.relativePath)) ||
+        null
+    );
+}
+
 /**
- * Chuyển đổi file thành Base64 Data URI
+ * Chuyển đổi file thành Base64 Data URI (async)
  */
-function fileToBase64(filePath) {
+async function fileToBase64(filePath) {
     const ext = path.extname(filePath).toLowerCase();
     const mimeType = MIME_TYPES[ext] || 'application/octet-stream';
-    const buffer = fs.readFileSync(filePath);
+    const buffer = await fsp.readFile(filePath);
     return `data:${mimeType};base64,${buffer.toString('base64')}`;
+}
+
+function escapeInlineScript(code) {
+    return code.replace(/<\/script/gi, '<\\/script');
+}
+
+function getUnityBuildFiles(buildFiles) {
+    const dataFile = buildFiles.find((f) =>
+        /\.(data|data\.unityweb|data\.gz|data\.br)$/i.test(f)
+    );
+    const wasmFile = buildFiles.find((f) =>
+        /\.(wasm|wasm\.unityweb|wasm\.gz|wasm\.br)$/i.test(f)
+    );
+    const frameworkFile = buildFiles.find((f) =>
+        /framework.*\.js(\.unityweb|\.gz|\.br)?$/i.test(f)
+    );
+    const loaderFile = buildFiles.find((f) =>
+        /loader.*\.js$/i.test(f)
+    );
+    return { dataFile, wasmFile, frameworkFile, loaderFile };
 }
 
 /**
@@ -71,28 +142,36 @@ function fileToBase64(filePath) {
  */
 async function bundleUnityPlayableGzip(gameDir) {
     let buildDir = path.join(gameDir, 'Build');
-    if (!fs.existsSync(buildDir)) {
+    try {
+        const stat = await fsp.stat(buildDir);
+        if (!stat.isDirectory()) buildDir = gameDir;
+    } catch {
         buildDir = gameDir;
     }
 
-    const buildFiles = fs.readdirSync(buildDir);
-
-    let dataFile      = buildFiles.find(f => f.endsWith('.data') || f.endsWith('.data.unityweb'));
-    let wasmFile      = buildFiles.find(f => f.endsWith('.wasm') || f.endsWith('.wasm.unityweb'));
-    let frameworkFile = buildFiles.find(f => f.includes('framework') && f.endsWith('.js'));
-    let loaderFile    = buildFiles.find(f => f.includes('loader') && f.endsWith('.js'));
+    const buildFiles = await fsp.readdir(buildDir);
+    const { dataFile, wasmFile, frameworkFile, loaderFile } = getUnityBuildFiles(buildFiles);
 
     if (!dataFile || !wasmFile || !frameworkFile || !loaderFile) {
         throw new Error('Thiếu cấu trúc file build Unity WebGL (.data, .wasm, .framework.js, .loader.js)!');
     }
 
-    console.log('[Playable Exporter] Gzip Level 9 nén dữ liệu Unity...');
-    const dataB64Gz      = compressToBase64Gzip(path.join(buildDir, dataFile));
-    const wasmB64Gz      = compressToBase64Gzip(path.join(buildDir, wasmFile));
-    const frameworkB64Gz = compressToBase64Gzip(path.join(buildDir, frameworkFile));
-    const loaderCode     = fs.readFileSync(path.join(buildDir, loaderFile), 'utf8');
+    const brFiles = [dataFile, wasmFile, frameworkFile].filter((f) => /\.br$/i.test(f));
+    if (brFiles.length > 0) {
+        throw new Error(
+            `Phát hiện file Unity nén Brotli (${brFiles.join(', ')}). Hãy build Unity WebGL với Compression Format = Gzip hoặc Disabled để xuất Single-HTML.`
+        );
+    }
 
-    const safeLoader = loaderCode.replace(/<\/script/gi, '<\\/script');
+    console.log('[Playable Exporter] Gzip Level 9 nén dữ liệu Unity bất đồng bộ...');
+    const [dataB64Gz, wasmB64Gz, frameworkB64Gz, loaderCode] = await Promise.all([
+        compressToBase64Gzip(path.join(buildDir, dataFile)),
+        compressToBase64Gzip(path.join(buildDir, wasmFile)),
+        compressToBase64Gzip(path.join(buildDir, frameworkFile)),
+        fsp.readFile(path.join(buildDir, loaderFile), 'utf8')
+    ]);
+
+    const safeLoader = escapeInlineScript(loaderCode);
 
     const templateHtml = `<!DOCTYPE html>
 <html lang="en-us">
@@ -131,15 +210,17 @@ async function bundleUnityPlayableGzip(gameDir) {
         var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
         var lut = new Uint8Array(256);
         for (var i = 0; i < chars.length; i++) lut[chars.charCodeAt(i)] = i;
-        var bLen = b64.length * 0.75, len = b64.length, p = 0;
+        var len = b64.length;
+        var bLen = len * 0.75;
         if (b64[len - 1] === '=') { bLen--; if (b64[len - 2] === '=') bLen--; }
         var ab = new ArrayBuffer(bLen), bytes = new Uint8Array(ab);
-        for (var i = 0; i < len; i += 4) {
-          var e1 = lut[b64.charCodeAt(i)], e2 = lut[b64.charCodeAt(i + 1)],
-              e3 = lut[b64.charCodeAt(i + 2)], e4 = lut[b64.charCodeAt(i + 3)];
+        var p = 0;
+        for (var j = 0; j < len; j += 4) {
+          var e1 = lut[b64.charCodeAt(j)], e2 = lut[b64.charCodeAt(j + 1)],
+              e3 = lut[b64.charCodeAt(j + 2)], e4 = lut[b64.charCodeAt(j + 3)];
           bytes[p++] = (e1 << 2) | (e2 >> 4);
-          bytes[p++] = ((e2 & 15) << 4) | (e3 >> 2);
-          bytes[p++] = ((e3 & 3) << 6) | (e4 & 63);
+          if (p < bLen) bytes[p++] = ((e2 & 15) << 4) | (e3 >> 2);
+          if (p < bLen) bytes[p++] = ((e3 & 3) << 6) | (e4 & 63);
         }
         return bytes;
       }
@@ -163,8 +244,10 @@ async function bundleUnityPlayableGzip(gameDir) {
       var progressEl = document.getElementById('load-progress');
 
       async function initPlayable() {
-        console.log('[Playable] Decompressing Unity Assets via native DecompressionStream...');
         try {
+          if (typeof DecompressionStream !== 'function') {
+            throw new Error('Trình duyệt không hỗ trợ DecompressionStream API.');
+          }
           if (progressEl) progressEl.textContent = 'Đang giải nén tài nguyên...';
 
           var results = await Promise.all([
@@ -190,39 +273,36 @@ async function bundleUnityPlayableGzip(gameDir) {
             productVersion: '1.0'
           };
 
-          var script = document.createElement('script');
-          script.src = frameworkUrl;
-          script.onload = function() {
-            if (typeof createUnityInstance === 'function') {
-              createUnityInstance(canvas, config, function(progress) {
-                if (progressEl) progressEl.textContent = 'Đang tải trò chơi: ' + Math.round(progress * 100) + '%';
-              })
-              .then(function(unityInstance) {
-                console.log('[Playable] 🚀 Unity Loaded Successfully!');
-                if (loadingOverlay) {
-                  loadingOverlay.style.opacity = '0';
-                  setTimeout(function() { loadingOverlay.style.display = 'none'; }, 400);
-                }
-              })
-              .catch(function(err) {
-                console.error('[Playable] Unity launch error:', err);
-                alert('Unity Error: ' + err);
-              });
-            } else {
-              console.error('[Playable] createUnityInstance not defined after framework load');
+          if (typeof createUnityInstance !== 'function') {
+            throw new Error('createUnityInstance không tồn tại trong Unity Loader.');
+          }
+
+          // createUnityInstance tự tải config.frameworkUrl (không chèn script thủ công để tránh load trùng 2 lần)
+          createUnityInstance(canvas, config, function(progress) {
+            if (progressEl) progressEl.textContent = 'Đang tải trò chơi: ' + Math.round(progress * 100) + '%';
+          })
+          .then(function() {
+            URL.revokeObjectURL(dataUrl);
+            URL.revokeObjectURL(wasmUrl);
+            URL.revokeObjectURL(frameworkUrl);
+            if (loadingOverlay) {
+              loadingOverlay.style.opacity = '0';
+              setTimeout(function() { loadingOverlay.style.display = 'none'; }, 400);
             }
-          };
-          document.body.appendChild(script);
+          })
+          .catch(function(err) {
+            console.error('[Playable] Unity launch error:', err);
+            if (progressEl) progressEl.textContent = 'Lỗi khởi chạy Unity: ' + err;
+          });
 
         } catch (error) {
-          console.error('[Playable] ❌ Decompression error:', error);
+          console.error('[Playable] Decompression error:', error);
           if (progressEl) progressEl.textContent = 'Lỗi giải nén: ' + error.message;
         }
       }
 
       // === PLAYABLE AD CTA HANDLER ===
       window.openAppStore = function(customUrl) {
-        console.log('[Playable Ad] CTA Clicked');
         if (window.mraid && typeof mraid.open === 'function') {
           mraid.open(customUrl || '');
         } else if (window.FbPlayableAd && typeof FbPlayableAd.onCTAClick === 'function') {
@@ -231,8 +311,6 @@ async function bundleUnityPlayableGzip(gameDir) {
           ExitApi.exit();
         } else if (customUrl) {
           window.open(customUrl, '_blank');
-        } else {
-          alert('CTA Clicked! (MRAID / AppStore Link trigger)');
         }
       };
 
@@ -241,12 +319,10 @@ async function bundleUnityPlayableGzip(gameDir) {
   </body>
 </html>`;
 
-    const outputContent = templateHtml
+    return templateHtml
         .split('__UNITY_DATA_B64_GZ__').join(dataB64Gz)
         .split('__UNITY_WASM_B64_GZ__').join(wasmB64Gz)
         .split('__UNITY_FRAMEWORK_B64_GZ__').join(frameworkB64Gz);
-
-    return outputContent;
 }
 
 /**
@@ -254,110 +330,114 @@ async function bundleUnityPlayableGzip(gameDir) {
  * Dùng Gzip Level 9 cho JS/JSON + Browser DecompressionStream API để giải nén runtime
  */
 async function bundleGeneralPlayableHtml(gameDir) {
-    const allFiles = getAllFiles(gameDir);
+    const allFiles = await getAllFiles(gameDir);
+    const filteredFiles = filterProductionFiles(allFiles);
 
-    // Bỏ qua các file không cần thiết cho production playable ad
-    const SKIP_EXTENSIONS = new Set(['.map', '.md', '.txt', '.DS_Store', '.gitignore', '.npmignore', '.log', '.bat', '.sh']);
-    const filteredFiles = allFiles.filter(f => {
-        const ext = path.extname(f.fullPath).toLowerCase();
-        const base = path.basename(f.fullPath);
-        if (SKIP_EXTENSIONS.has(ext)) return false;
-        if (base === '.DS_Store' || base === 'Thumbs.db') return false;
-        if (f.relativePath.startsWith('__MACOSX/')) return false;
-        return true;
-    });
-
-    let indexFile = filteredFiles.find(f => f.relativePath === 'index.html');
+    let indexFile = filteredFiles.find((f) => f.relativePath === 'index.html');
     if (!indexFile) {
-        indexFile = filteredFiles.find(f => f.relativePath.endsWith('.html'));
+        indexFile = filteredFiles.find((f) => f.relativePath.endsWith('.html'));
     }
     if (!indexFile) {
         throw new Error('Không tìm thấy file HTML chính (index.html) trong thư mục game.');
     }
 
-    let htmlContent = fs.readFileSync(indexFile.fullPath, 'utf8');
+    let htmlContent = await fsp.readFile(indexFile.fullPath, 'utf8');
 
-    // 1. Phân loại tài nguyên
+    // 1. Xác định các static <script src="..."> để inline đồng bộ
     const staticScriptPaths = new Set();
-    const scriptTagRegex = /<script[^>]+src=["']([^"']+)["'][^>]*>\s*<\/script>/gi;
+    const scriptTagRegex = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi;
     let sm;
     while ((sm = scriptTagRegex.exec(htmlContent)) !== null) {
-        const src = sm[1].split('?')[0];
-        const jsFile = filteredFiles.find(f =>
-            f.relativePath === src ||
-            f.relativePath.endsWith('/' + src) ||
-            src.endsWith(f.relativePath)
-        );
+        const jsFile = findMatchingFile(filteredFiles, sm[1]);
         if (jsFile) {
             staticScriptPaths.add(jsFile.relativePath);
         }
     }
 
-    const COMPRESSIBLE_EXTS = new Set(['.json', '.svg', '.xml', '.atlas', '.plist']);
-
     const assetsMap = {};     // PNG/JPG/Audio/Font: base64 data URI
-    const assetsGzMap = {};   // JSON/SVG/XML: gzip+base64
+    const assetsGzMap = {};   // JSON/SVG/XML/atlas/plist: gzip+base64
     const jsGzMap = {};       // Dynamic JS (không static inline): gzip+base64
 
-    filteredFiles.forEach(file => {
-        const ext = path.extname(file.fullPath).toLowerCase();
-        if (ext === '.html' || ext === '.css') return;
+    await Promise.all(
+        filteredFiles.map(async (file) => {
+            const ext = path.extname(file.fullPath).toLowerCase();
+            if (ext === '.html' || ext === '.css') return;
+            if (staticScriptPaths.has(file.relativePath)) return;
 
-        // Nếu là script tĩnh có sẵn trong index.html -> sẽ được inline trực tiếp
-        if (staticScriptPaths.has(file.relativePath)) return;
-
-        if (ext === '.js') {
-            jsGzMap[file.relativePath] = compressToBase64Gzip(file.fullPath);
-        } else if (COMPRESSIBLE_EXTS.has(ext)) {
-            assetsGzMap[file.relativePath] = compressToBase64Gzip(file.fullPath);
-        } else {
-            assetsMap[file.relativePath] = fileToBase64(file.fullPath);
-        }
-    });
-
-    // 2. Inline CSS & icon links
-    htmlContent = htmlContent.replace(/<link[^>]+rel=["'](?:stylesheet|icon|apple-touch-icon|shortcut icon)["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi, (match, href) => {
-        const cleanHref = href.split('?')[0];
-        const cssFile = filteredFiles.find(f => f.relativePath === cleanHref || f.relativePath.endsWith(cleanHref));
-        if (cssFile) {
-            const ext = path.extname(cssFile.fullPath).toLowerCase();
-            if (ext === '.css') {
-                let cssContent = fs.readFileSync(cssFile.fullPath, 'utf8');
-                cssContent = cssContent.replace(/url\((['"]?)([^'")(]+)\1\)/gi, (m, quote, urlPath) => {
-                    const cleanUrl = urlPath.split('?')[0];
-                    const asset = filteredFiles.find(f => f.relativePath === cleanUrl || f.relativePath.endsWith(cleanUrl));
-                    if (asset) {
-                        return `url("${fileToBase64(asset.fullPath)}")`;
-                    }
-                    return m;
-                });
-                return `<style>\n${cssContent}\n</style>`;
-            } else if (assetsMap[cssFile.relativePath]) {
-                return `<link rel="shortcut icon" href="${assetsMap[cssFile.relativePath]}"/>`;
+            if (ext === '.js') {
+                jsGzMap[file.relativePath] = await compressToBase64Gzip(file.fullPath);
+            } else if (COMPRESSIBLE_EXTS.has(ext)) {
+                assetsGzMap[file.relativePath] = await compressToBase64Gzip(file.fullPath);
+            } else {
+                assetsMap[file.relativePath] = await fileToBase64(file.fullPath);
             }
-        }
-        return match;
-    });
+        })
+    );
 
-    // 3. Inline các static <script src="..."> trực tiếp vào đúng vị trí để giữ nguyên thứ tự thực thi đồng bộ
-    htmlContent = htmlContent.replace(/<script[^>]+src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (match, src) => {
-        const cleanSrc = src.split('?')[0];
-        const jsFile = filteredFiles.find(f =>
-            f.relativePath === cleanSrc ||
-            f.relativePath.endsWith('/' + cleanSrc) ||
-            cleanSrc.endsWith(f.relativePath)
-        );
-        if (jsFile) {
-            let jsContent = fs.readFileSync(jsFile.fullPath, 'utf8');
-            return `<script>\n${jsContent}\n</script>`;
+    // 2. Inline CSS & icon links (hỗ trợ cả rel trước href và href trước rel)
+    const linkMatches = [...htmlContent.matchAll(/<link\b[^>]*>/gi)];
+    for (const m of linkMatches) {
+        const tag = m[0];
+        const relMatch = /\brel=["']([^"']+)["']/i.exec(tag);
+        const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
+        if (!relMatch || !hrefMatch) continue;
+
+        const relVal = relMatch[1].toLowerCase().trim();
+        if (!['stylesheet', 'icon', 'apple-touch-icon', 'shortcut icon'].includes(relVal)) continue;
+
+        const targetFile = findMatchingFile(filteredFiles, hrefMatch[1]);
+        if (!targetFile) continue;
+
+        const ext = path.extname(targetFile.fullPath).toLowerCase();
+        let replacement = null;
+
+        if (ext === '.css') {
+            let cssContent = await fsp.readFile(targetFile.fullPath, 'utf8');
+            const urlMatches = [...cssContent.matchAll(/url\((['"]?)([^'")(]+)\1\)/gi)];
+            for (const um of urlMatches) {
+                const rawUrl = um[2];
+                if (rawUrl.startsWith('data:')) continue;
+                const asset = findMatchingFile(filteredFiles, rawUrl);
+                if (asset) {
+                    const dataUri = await fileToBase64(asset.fullPath);
+                    cssContent = cssContent.replace(um[0], `url("${dataUri}")`);
+                }
+            }
+            replacement = `<style>\n${cssContent}\n</style>`;
+        } else if (assetsMap[targetFile.relativePath]) {
+            replacement = `<link rel="shortcut icon" href="${assetsMap[targetFile.relativePath]}"/>`;
         }
-        return match;
-    });
+
+        if (replacement !== null) {
+            htmlContent = htmlContent.replace(tag, () => replacement);
+        }
+    }
+
+    // 3. Inline các static <script src="..."> vào đúng vị trí và escape </script>
+    const staticScriptsContent = new Map();
+    for (const relPath of staticScriptPaths) {
+        const jsFile = filteredFiles.find((f) => f.relativePath === relPath);
+        if (jsFile) {
+            const rawJs = await fsp.readFile(jsFile.fullPath, 'utf8');
+            staticScriptsContent.set(relPath, escapeInlineScript(rawJs));
+        }
+    }
+
+    htmlContent = htmlContent.replace(
+        /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi,
+        (match, src) => {
+            const jsFile = findMatchingFile(filteredFiles, src);
+            if (jsFile && staticScriptsContent.has(jsFile.relativePath)) {
+                return `<script>\n${staticScriptsContent.get(jsFile.relativePath)}\n</script>`;
+            }
+            return match;
+        }
+    );
 
     // 4. Build injection script (Runtime interceptors)
-    const safeAssetsJson   = JSON.stringify(assetsMap).replace(/<\/script/gi, '<\\/script');
-    const safeAssetsGzJson = JSON.stringify(assetsGzMap).replace(/<\/script/gi, '<\\/script');
-    const safeJsGzJson     = JSON.stringify(jsGzMap).replace(/<\/script/gi, '<\\/script');
+    const safeAssetsJson   = escapeInlineScript(JSON.stringify(assetsMap));
+    const safeAssetsGzJson = escapeInlineScript(JSON.stringify(assetsGzMap));
+    const safeJsGzJson     = escapeInlineScript(JSON.stringify(jsGzMap));
 
     const injectScript = `
 <script>
@@ -368,7 +448,9 @@ window.__PLAYABLE_JS_GZ__     = ${safeJsGzJson};
 
 // --- Gzip Decompressor dùng Browser DecompressionStream API ---
 async function __decompressGz__(b64gz) {
-    var bytes = Uint8Array.from(atob(b64gz), function(c) { return c.charCodeAt(0); });
+    var binStr = atob(b64gz);
+    var bytes = new Uint8Array(binStr.length);
+    for (var i = 0; i < binStr.length; i++) { bytes[i] = binStr.charCodeAt(i); }
     var ds = new DecompressionStream('gzip');
     var writer = ds.writable.getWriter();
     writer.write(bytes);
@@ -383,18 +465,18 @@ async function __decompressGz__(b64gz) {
     var totalLen = chunks.reduce(function(acc, chunk) { return acc + chunk.length; }, 0);
     var total = new Uint8Array(totalLen);
     var offset = 0;
-    for (var i = 0; i < chunks.length; i++) {
-        total.set(chunks[i], offset);
-        offset += chunks[i].length;
+    for (var k = 0; k < chunks.length; k++) {
+        total.set(chunks[k], offset);
+        offset += chunks[k].length;
     }
-    return new TextDecoder().decode(total);
+    return new TextDecoder('utf-8').decode(total);
 }
 
 // --- Runtime Interceptors (XHR, fetch, Image, Audio, Script) ---
 (function () {
     function getCleanPath(url) {
         if (!url || typeof url !== 'string') return '';
-        return url.replace(/^\\.\\//,'').replace(/^\\//,'').split('?')[0];
+        return url.replace(/^\\.\\//, '').replace(/^\\//, '').split('?')[0].split('#')[0];
     }
 
     function b64ToUint8Array(b64) {
@@ -407,8 +489,7 @@ async function __decompressGz__(b64gz) {
     }
 
     function b64ToText(b64) {
-        var parts = b64.split(',');
-        return atob(parts[1] || parts[0]);
+        return new TextDecoder('utf-8').decode(b64ToUint8Array(b64));
     }
 
     function getBase64Asset(url) {
@@ -431,14 +512,16 @@ async function __decompressGz__(b64gz) {
         return !!(window.__PLAYABLE_JS_GZ__[cleanUrl] || window.__PLAYABLE_JS_GZ__[url]);
     }
 
-    // Script createElement interceptor — hỗ trợ dynamic gzip JS
+    // Script createElement interceptor — hỗ trợ dynamic gzip JS + fallback về native src cho script ngoài
+    var origScriptSrc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
     var origCreateElement = document.createElement;
     document.createElement = function (tagName) {
         var elem = origCreateElement.call(document, tagName);
         if (tagName && tagName.toLowerCase() === 'script') {
             var srcVal = '';
             Object.defineProperty(elem, 'src', {
-                get: function () { return srcVal; },
+                configurable: true,
+                get: function () { return srcVal || (origScriptSrc && origScriptSrc.get ? origScriptSrc.get.call(this) : ''); },
                 set: function (val) {
                     srcVal = val;
                     var gz = getGzData(val);
@@ -449,8 +532,15 @@ async function __decompressGz__(b64gz) {
                                 if (typeof elem.onload === 'function') elem.onload();
                                 elem.dispatchEvent(new Event('load'));
                             }, 0);
+                        }).catch(function (e) {
+                            console.error('[Playable] Script decompress error:', e);
+                            if (typeof elem.onerror === 'function') elem.onerror(e);
+                            elem.dispatchEvent(new Event('error'));
                         });
                         return;
+                    }
+                    if (origScriptSrc && origScriptSrc.set) {
+                        origScriptSrc.set.call(this, getBase64Asset(val));
                     }
                 }
             });
@@ -462,6 +552,7 @@ async function __decompressGz__(b64gz) {
     var origImageSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
     if (origImageSrc && origImageSrc.set) {
         Object.defineProperty(HTMLImageElement.prototype, 'src', {
+            configurable: true,
             get: origImageSrc.get,
             set: function (val) { origImageSrc.set.call(this, getBase64Asset(val)); }
         });
@@ -472,92 +563,125 @@ async function __decompressGz__(b64gz) {
         var origAudioSrc = Object.getOwnPropertyDescriptor(HTMLAudioElement.prototype, 'src');
         if (origAudioSrc && origAudioSrc.set) {
             Object.defineProperty(HTMLAudioElement.prototype, 'src', {
+                configurable: true,
                 get: origAudioSrc.get,
                 set: function (val) { origAudioSrc.set.call(this, getBase64Asset(val)); }
             });
         }
     }
 
-    // XHR interceptor — hỗ trợ gzip assets và plain base64
+    // XHR interceptor — hỗ trợ gzip assets, plain base64, tái sử dụng XHR & fallback mạng thật
     if (window.XMLHttpRequest) {
         var origXHR = window.XMLHttpRequest;
+        var origResponseTypeDesc = Object.getOwnPropertyDescriptor(origXHR.prototype, 'responseType');
+
+        function setMockProps(xhr, responseVal, responseTextVal) {
+            Object.defineProperty(xhr, 'readyState',   { value: 4,    writable: true, configurable: true });
+            Object.defineProperty(xhr, 'status',       { value: 200,  writable: true, configurable: true });
+            Object.defineProperty(xhr, 'statusText',   { value: 'OK', writable: true, configurable: true });
+            Object.defineProperty(xhr, 'responseText', { value: responseTextVal, writable: true, configurable: true });
+            Object.defineProperty(xhr, 'response',     { value: responseVal, writable: true, configurable: true });
+        }
+
         function MockXHR() {
             var xhr = new origXHR();
-            var targetUrl  = '';
-            var targetB64  = null;
-            var targetGz   = null;
+            var targetUrl = '';
+            var targetB64 = null;
+            var targetGz  = null;
             var responseTypeVal = '';
+            var isIntercepted = false;
 
             var origOpen = xhr.open;
-            xhr.open = function (method, url, async, user, password) {
+            xhr.open = function (method, url) {
                 targetUrl = url;
-                targetB64 = getBase64Asset(url);
-                if (targetB64 && targetB64.startsWith('data:')) {
-                    // plain asset — handle in send
-                } else {
-                    targetGz = getGzData(url);
-                    if (!targetGz) {
-                        origOpen.apply(this, arguments);
-                    }
-                    // gzip asset — handle in send, don't call origOpen
+                targetB64 = null;
+                targetGz  = null;
+                isIntercepted = false;
+
+                var candidateB64 = getBase64Asset(url);
+                if (candidateB64 && candidateB64.startsWith('data:')) {
+                    targetB64 = candidateB64;
+                    isIntercepted = true;
+                    return;
+                }
+
+                var candidateGz = getGzData(url);
+                if (candidateGz) {
+                    targetGz = candidateGz;
+                    isIntercepted = true;
+                    return;
+                }
+
+                origOpen.apply(this, arguments);
+                if (responseTypeVal && origResponseTypeDesc && origResponseTypeDesc.set) {
+                    try { origResponseTypeDesc.set.call(xhr, responseTypeVal); } catch (e) {}
                 }
             };
 
             Object.defineProperty(xhr, 'responseType', {
-                get: function () { return responseTypeVal; },
-                set: function (val) { responseTypeVal = val; try { xhr.__resType = val; } catch (e) {} }
+                configurable: true,
+                get: function () {
+                    if (!isIntercepted && origResponseTypeDesc && origResponseTypeDesc.get) {
+                        return origResponseTypeDesc.get.call(xhr);
+                    }
+                    return responseTypeVal;
+                },
+                set: function (val) {
+                    responseTypeVal = val;
+                    if (!isIntercepted && origResponseTypeDesc && origResponseTypeDesc.set) {
+                        try { origResponseTypeDesc.set.call(xhr, val); } catch (e) {}
+                    }
+                }
             });
 
             var origSend = xhr.send;
-            xhr.send = function (body) {
-                // --- Gzip asset/JS ---
+            xhr.send = function () {
                 if (targetGz) {
                     var _isJs = isGzJs(targetUrl);
                     __decompressGz__(targetGz).then(function (text) {
                         var responseVal;
+                        var responseTextVal = text;
                         if (responseTypeVal === 'json') {
                             try { responseVal = JSON.parse(text); } catch (e) { responseVal = {}; }
                         } else if (responseTypeVal === 'arraybuffer') {
                             responseVal = new TextEncoder().encode(text).buffer;
+                            responseTextVal = '';
                         } else if (responseTypeVal === 'blob') {
                             responseVal = new Blob([text], { type: _isJs ? 'application/javascript' : 'application/json' });
+                            responseTextVal = '';
                         } else {
                             responseVal = text;
                         }
-                        Object.defineProperty(xhr, 'readyState',   { value: 4,    writable: true });
-                        Object.defineProperty(xhr, 'status',       { value: 200,  writable: true });
-                        Object.defineProperty(xhr, 'statusText',   { value: 'OK', writable: true });
-                        Object.defineProperty(xhr, 'responseText', { value: (typeof responseVal === 'string' ? responseVal : JSON.stringify(responseVal)), writable: true });
-                        Object.defineProperty(xhr, 'response',     { value: responseVal, writable: true });
+                        setMockProps(xhr, responseVal, responseTextVal);
                         if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
                         if (typeof xhr.onload === 'function') xhr.onload();
                         xhr.dispatchEvent(new Event('load'));
                     }).catch(function (e) {
                         console.error('[Playable XHR] Decompress error:', e);
+                        if (typeof xhr.onerror === 'function') xhr.onerror(e);
+                        xhr.dispatchEvent(new Event('error'));
                     });
                     return;
                 }
 
-                // --- Plain base64 asset ---
-                if (targetB64 && targetB64.startsWith('data:')) {
+                if (targetB64) {
                     setTimeout(function () {
                         var mime = targetB64.split(';')[0].replace('data:', '');
                         var bytes = b64ToUint8Array(targetB64);
                         var responseVal;
+                        var responseTextVal = '';
                         if (responseTypeVal === 'arraybuffer') {
                             responseVal = bytes.buffer;
                         } else if (responseTypeVal === 'json') {
-                            try { responseVal = JSON.parse(b64ToText(targetB64)); } catch (e) { responseVal = {}; }
+                            responseTextVal = b64ToText(targetB64);
+                            try { responseVal = JSON.parse(responseTextVal); } catch (e) { responseVal = {}; }
                         } else if (responseTypeVal === 'blob') {
                             responseVal = new Blob([bytes], { type: mime });
                         } else {
-                            responseVal = b64ToText(targetB64);
+                            responseTextVal = b64ToText(targetB64);
+                            responseVal = responseTextVal;
                         }
-                        Object.defineProperty(xhr, 'readyState',   { value: 4,    writable: true });
-                        Object.defineProperty(xhr, 'status',       { value: 200,  writable: true });
-                        Object.defineProperty(xhr, 'statusText',   { value: 'OK', writable: true });
-                        Object.defineProperty(xhr, 'responseText', { value: (typeof responseVal === 'string' ? responseVal : JSON.stringify(responseVal)), writable: true });
-                        Object.defineProperty(xhr, 'response',     { value: responseVal, writable: true });
+                        setMockProps(xhr, responseVal, responseTextVal);
                         if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
                         if (typeof xhr.onload === 'function') xhr.onload();
                         xhr.dispatchEvent(new Event('load'));
@@ -573,13 +697,12 @@ async function __decompressGz__(b64gz) {
         window.XMLHttpRequest = MockXHR;
     }
 
-    // Fetch interceptor — hỗ trợ gzip và plain base64
+    // Fetch interceptor — hỗ trợ gzip và plain base64 (lazy UTF-8 decoding)
     if (window.fetch) {
         var origFetch = window.fetch;
-        window.fetch = function (input, init) {
+        window.fetch = function (input) {
             var url = (typeof input === 'string') ? input : (input && input.url);
 
-            // Gzip asset/JS
             var gz = getGzData(url);
             if (gz) {
                 var _isJs = isGzJs(url);
@@ -589,7 +712,8 @@ async function __decompressGz__(b64gz) {
                     return {
                         ok: true, status: 200, statusText: 'OK',
                         headers: { get: function (h) {
-                            if (!h) return null; h = h.toLowerCase();
+                            if (!h) return null;
+                            h = h.toLowerCase();
                             if (h === 'content-type') return mime;
                             if (h === 'content-length') return String(bytes.length);
                             return null;
@@ -603,23 +727,25 @@ async function __decompressGz__(b64gz) {
                 });
             }
 
-            // Plain base64 asset
             var b64 = getBase64Asset(url);
             if (b64 && b64.startsWith('data:')) {
                 var mime = b64.split(';')[0].replace('data:', '');
                 var bytes = b64ToUint8Array(b64);
-                var textStr = b64ToText(b64);
                 return Promise.resolve({
                     ok: true, status: 200, statusText: 'OK',
                     headers: { get: function (h) {
-                        if (!h) return null; h = h.toLowerCase();
+                        if (!h) return null;
+                        h = h.toLowerCase();
                         if (h === 'content-length') return String(bytes.length);
                         if (h === 'content-type') return mime;
                         return null;
                     }},
                     body: null,
-                    text:        function () { return Promise.resolve(textStr); },
-                    json:        function () { return Promise.resolve(JSON.parse(textStr)); },
+                    text:        function () { return Promise.resolve(new TextDecoder('utf-8').decode(bytes)); },
+                    json:        function () {
+                        try { return Promise.resolve(JSON.parse(new TextDecoder('utf-8').decode(bytes))); }
+                        catch (e) { return Promise.resolve({}); }
+                    },
                     arrayBuffer: function () { return Promise.resolve(bytes.buffer); },
                     blob:        function () { return Promise.resolve(new Blob([bytes], { type: mime })); }
                 });
@@ -632,7 +758,6 @@ async function __decompressGz__(b64gz) {
 
 // === PLAYABLE AD CTA HANDLER ===
 window.openAppStore = function (customUrl) {
-    console.log('[Playable Ad] CTA Clicked');
     if (window.mraid && typeof mraid.open === 'function') {
         mraid.open(customUrl || '');
     } else if (window.FbPlayableAd && typeof FbPlayableAd.onCTAClick === 'function') {
@@ -641,15 +766,15 @@ window.openAppStore = function (customUrl) {
         ExitApi.exit();
     } else if (customUrl) {
         window.open(customUrl, '_blank');
-    } else {
-        alert('CTA Clicked! (MRAID / AppStore Link trigger)');
     }
 };
 </script>
 `;
 
     if (htmlContent.includes('<head>')) {
-        htmlContent = htmlContent.replace('<head>', `<head>${injectScript}`);
+        htmlContent = htmlContent.replace('<head>', () => `<head>${injectScript}`);
+    } else if (/<head\b[^>]*>/i.test(htmlContent)) {
+        htmlContent = htmlContent.replace(/<head\b[^>]*>/i, (headTag) => `${headTag}${injectScript}`);
     } else {
         htmlContent = `${injectScript}\n${htmlContent}`;
     }
@@ -661,116 +786,133 @@ window.openAppStore = function (customUrl) {
  * Đóng gói game thành tệp ZIP cho Ad Networks (bỏ source maps & non-essential files)
  */
 async function bundleZipAd(gameDir, outputPath) {
-    const SKIP_EXTENSIONS = new Set(['.map', '.md', '.txt', '.DS_Store', '.gitignore', '.npmignore', '.log', '.bat', '.sh']);
-    const allFiles = getAllFiles(gameDir);
-    const filteredFiles = allFiles.filter(f => {
-        const ext = path.extname(f.fullPath).toLowerCase();
-        const base = path.basename(f.fullPath);
-        if (SKIP_EXTENSIONS.has(ext)) return false;
-        if (base === '.DS_Store' || base === 'Thumbs.db') return false;
-        if (f.relativePath.startsWith('__MACOSX/')) return false;
-        return true;
-    });
+    const allFiles = await getAllFiles(gameDir);
+    const filteredFiles = filterProductionFiles(allFiles);
 
     return new Promise((resolve, reject) => {
         const output = fs.createWriteStream(outputPath);
         const archive = archiver('zip', { zlib: { level: 9 } });
 
         output.on('close', () => resolve(outputPath));
+        output.on('error', (err) => reject(err));
         archive.on('error', (err) => reject(err));
 
         archive.pipe(output);
-        filteredFiles.forEach(file => {
+        filteredFiles.forEach((file) => {
             archive.file(file.fullPath, { name: file.relativePath });
         });
         archive.finalize();
     });
 }
 
-
 /**
  * Kiểm tra xem thư mục có phải là Unity WebGL build hay không
+ * (hỗ trợ cả .data/.wasm, .unityweb, .gz, .br)
  */
 function isUnityBuildDir(gameDir) {
-    const files = fs.readdirSync(gameDir);
-    let buildDir = gameDir;
-    if (files.includes('Build')) {
-        buildDir = path.join(gameDir, 'Build');
+    if (!fs.existsSync(gameDir)) return false;
+    let buildDir = path.join(gameDir, 'Build');
+    if (!fs.existsSync(buildDir) || !fs.statSync(buildDir).isDirectory()) {
+        buildDir = gameDir;
     }
-    if (fs.existsSync(buildDir)) {
-        const buildFiles = fs.readdirSync(buildDir);
-        const hasData = buildFiles.some(f => f.endsWith('.data'));
-        const hasWasm = buildFiles.some(f => f.endsWith('.wasm'));
-        if (hasData && hasWasm) return true;
-    }
-    return false;
+    const buildFiles = fs.readdirSync(buildDir);
+    const { dataFile, wasmFile, frameworkFile, loaderFile } = getUnityBuildFiles(buildFiles);
+    return Boolean(dataFile && wasmFile && frameworkFile && loaderFile);
 }
 
 /**
- * Hàm export chính
+ * Tính chữ ký nhẹ (file count + total bytes + max mtimeMs) để cache kết quả export
  */
-async function exportPlayableAd(gameDir, format = 'single-html', outputDir) {
+async function computeDirectorySignature(gameDir) {
+    const files = await getAllFiles(gameDir);
+    let totalSize = 0;
+    let maxMtimeMs = 0;
+    for (const f of files) {
+        const stat = await fsp.stat(f.fullPath);
+        totalSize += stat.size;
+        if (stat.mtimeMs > maxMtimeMs) maxMtimeMs = stat.mtimeMs;
+    }
+    return `${files.length}:${totalSize}:${Math.floor(maxMtimeMs)}`;
+}
+
+function invalidateCache(gameDir) {
+    const resolved = path.resolve(gameDir);
+    for (const key of exportCache.keys()) {
+        if (key.startsWith(`${resolved}:`)) {
+            exportCache.delete(key);
+        }
+    }
+}
+
+/**
+ * Hàm export chính (có cache theo chữ ký thư mục để tránh nén lại 2 lần)
+ */
+async function exportPlayableAd(gameDir, format = 'single-html', outputDir, options = {}) {
     if (!fs.existsSync(gameDir)) {
         throw new Error('Thư mục game không tồn tại.');
     }
-
-    if (!fs.existsSync(outputDir)) {
-        fs.mkdirSync(outputDir, { recursive: true });
+    if (format !== 'single-html' && format !== 'zip') {
+        throw new Error('Định dạng xuất bản không hợp lệ (hỗ trợ "single-html" hoặc "zip").');
     }
 
-    const folderName = path.basename(gameDir);
+    await fsp.mkdir(outputDir, { recursive: true });
+
+    const resolvedGameDir = path.resolve(gameDir);
+    const resolvedOutputDir = path.resolve(outputDir);
+    const folderName = path.basename(resolvedGameDir);
+    const filename = format === 'single-html'
+        ? `${folderName}_playable.html`
+        : `${folderName}_playable.zip`;
+    const outputPath = path.join(resolvedOutputDir, filename);
+
+    const cacheKey = `${resolvedGameDir}:${resolvedOutputDir}:${format}`;
+    const signature = await computeDirectorySignature(resolvedGameDir);
+
+    if (!options.forceRebuild) {
+        const cached = exportCache.get(cacheKey);
+        if (cached && cached.signature === signature && fs.existsSync(cached.result.filePath)) {
+            return { ...cached.result, fromCache: true };
+        }
+    }
 
     if (format === 'single-html') {
         let htmlContent;
-        if (isUnityBuildDir(gameDir)) {
-            console.log(`[Playable Exporter] Phát hiện Unity WebGL build cho "${folderName}". Đang áp dụng thuật toán nén Gzip cực hạn + Blob URLs...`);
-            htmlContent = await bundleUnityPlayableGzip(gameDir);
+        if (isUnityBuildDir(resolvedGameDir)) {
+            console.log(`[Playable Exporter] Phát hiện Unity WebGL build cho "${folderName}". Đang nén Gzip + Blob URLs...`);
+            htmlContent = await bundleUnityPlayableGzip(resolvedGameDir);
         } else {
-            console.log(`[Playable Exporter] Áp dụng đóng gói Single-HTML tổng quát cho "${folderName}"...`);
-            htmlContent = await bundleGeneralPlayableHtml(gameDir);
+            console.log(`[Playable Exporter] Đóng gói Single-HTML cho "${folderName}"...`);
+            htmlContent = await bundleGeneralPlayableHtml(resolvedGameDir);
         }
-
-        const outputPath = path.join(outputDir, `${folderName}_playable.html`);
-        fs.writeFileSync(outputPath, htmlContent, 'utf8');
-
-        const stats = fs.statSync(outputPath);
-        const sizeBytes = stats.size;
-        const sizeMB = (sizeBytes / (1024 * 1024)).toFixed(2);
-
-        return {
-            filePath: outputPath,
-            filename: `${folderName}_playable.html`,
-            sizeBytes,
-            sizeMB,
-            isWithinLimit2MB: sizeBytes <= 2 * 1024 * 1024,
-            isWithinLimit5MB: sizeBytes <= 5 * 1024 * 1024,
-            format: 'single-html'
-        };
-    } else if (format === 'zip') {
-        const outputPath = path.join(outputDir, `${folderName}_playable.zip`);
-        await bundleZipAd(gameDir, outputPath);
-
-        const stats = fs.statSync(outputPath);
-        const sizeBytes = stats.size;
-        const sizeMB = (sizeBytes / (1024 * 1024)).toFixed(2);
-
-        return {
-            filePath: outputPath,
-            filename: `${folderName}_playable.zip`,
-            sizeBytes,
-            sizeMB,
-            isWithinLimit2MB: sizeBytes <= 2 * 1024 * 1024,
-            isWithinLimit5MB: sizeBytes <= 5 * 1024 * 1024,
-            format: 'zip'
-        };
+        await fsp.writeFile(outputPath, htmlContent, 'utf8');
     } else {
-        throw new Error('Định dạng xuất bản không hợp lệ (hỗ trợ "single-html" hoặc "zip").');
+        await bundleZipAd(resolvedGameDir, outputPath);
     }
+
+    const stats = await fsp.stat(outputPath);
+    const sizeBytes = stats.size;
+    const sizeMB = (sizeBytes / (1024 * 1024)).toFixed(2);
+
+    const result = {
+        filePath: outputPath,
+        filename,
+        sizeBytes,
+        sizeMB,
+        isWithinLimit2MB: sizeBytes <= 2 * 1024 * 1024,
+        isWithinLimit5MB: sizeBytes <= 5 * 1024 * 1024,
+        format,
+        fromCache: false
+    };
+
+    exportCache.set(cacheKey, { signature, result });
+    return result;
 }
 
 module.exports = {
     exportPlayableAd,
     bundleUnityPlayableGzip,
     bundleGeneralPlayableHtml,
-    bundleZipAd
+    bundleZipAd,
+    isUnityBuildDir,
+    invalidateCache
 };
